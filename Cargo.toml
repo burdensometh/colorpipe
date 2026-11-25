@@ -1,0 +1,19 @@
+[package]
+name = "colorpipe"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Deterministic color conversion, alpha compositing, and tiled image rendering engine"
+
+[lib]
+name = "colorpipe"
+path = "src/lib.rs"
+
+[[bin]]
+name = "colorpipe-demo"
+path = "src/bin/colorpipe-demo.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
