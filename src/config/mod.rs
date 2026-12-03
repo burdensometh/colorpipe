@@ -291,6 +291,15 @@ mod tests {
     }
 
     #[test]
+    fn perceptual_compress_survives_config_round_trips() {
+        let config = RenderConfig { gamut_map: GamutMap::PerceptualCompress, ..Default::default() };
+        let encoded = config.encode_v2().unwrap();
+        assert_eq!(RenderConfig::decode(&encoded, 4096).unwrap(), config);
+        let legacy = encode_v1_legacy(&config).unwrap();
+        assert_eq!(RenderConfig::decode(&legacy, 4096).unwrap().gamut_map, GamutMap::PerceptualCompress);
+    }
+
+    #[test]
     fn byte_limit_precedes_parse() {
         let bytes = vec![0; 32];
         assert!(matches!(RenderConfig::decode(&bytes, 8), Err(ColorPipeError::ResourceLimit { .. })));

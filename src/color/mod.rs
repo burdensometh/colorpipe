@@ -85,15 +85,16 @@ fn signed_area(a: Chromaticity, b: Chromaticity, c: Chromaticity) -> f32 {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GamutMap { Clip, PreserveLuma, Compress }
+pub enum GamutMap { Clip, PreserveLuma, Compress, PerceptualCompress }
 impl GamutMap {
-    pub fn tag(self) -> u8 { match self { Self::Clip => 0, Self::PreserveLuma => 1, Self::Compress => 2 } }
-    pub fn from_tag(tag: u8) -> Result<Self> { match tag { 0 => Ok(Self::Clip), 1 => Ok(Self::PreserveLuma), 2 => Ok(Self::Compress), v => Err(ColorPipeError::Decode(format!("invalid gamut map tag {v}"))) } }
+    pub fn tag(self) -> u8 { match self { Self::Clip => 0, Self::PreserveLuma => 1, Self::Compress => 2, Self::PerceptualCompress => 3 } }
+    pub fn from_tag(tag: u8) -> Result<Self> { match tag { 0 => Ok(Self::Clip), 1 => Ok(Self::PreserveLuma), 2 => Ok(Self::Compress), 3 => Ok(Self::PerceptualCompress), v => Err(ColorPipeError::Decode(format!("invalid gamut map tag {v}"))) } }
     pub fn map(self, rgb: [f64; 3]) -> [f64; 3] {
         match self {
             Self::Clip => rgb.map(|v| v.clamp(0.0, 1.0)),
             Self::PreserveLuma => preserve_luma(rgb),
             Self::Compress => compress(rgb),
+            Self::PerceptualCompress => perceptual_compress(rgb),
         }
     }
 }
@@ -157,6 +158,48 @@ fn compress(rgb: [f64; 3]) -> [f64; 3] {
     rgb.map(|v| (center + (v - center) * 0.5 / scale).clamp(0.0, 1.0))
 }
 
+/// Rec.709 luma weights of the sRGB primaries, shared by the
+/// lightness-preserving gamut maps.
+const LUMA_WEIGHTS: [f64; 3] = [0.2126, 0.7152, 0.0722];
+
+fn luma(rgb: [f64; 3]) -> f64 { LUMA_WEIGHTS[0] * rgb[0] + LUMA_WEIGHTS[1] * rgb[1] + LUMA_WEIGHTS[2] * rgb[2] }
+
+/// CIE L* perceptual lightness of a linear luminance: 0..=1 maps to 0..=100.
+fn perceptual_lightness(y: f64) -> f64 {
+    const EPSILON: f64 = 216.0 / 24389.0;
+    const KAPPA: f64 = 24389.0 / 27.0;
+    if y > EPSILON { 116.0 * y.cbrt() - 16.0 } else { KAPPA * y }
+}
+
+/// Inverse of [`perceptual_lightness`] for lightness in 0..=100.
+fn lightness_to_luma(lightness: f64) -> f64 {
+    const KAPPA: f64 = 24389.0 / 27.0;
+    if lightness > 8.0 { ((lightness + 16.0) / 116.0).powi(3) } else { lightness / KAPPA }
+}
+
+/// Perceptual-lightness-preserving wide-gamut compression.
+///
+/// Colors already inside the gamut cube are returned component-wise
+/// unchanged.  Otherwise the CIE L* lightness is preserved whenever the
+/// luminance itself is representable; out-of-range lightness (highlights
+/// above 1, sub-blacks below 0) is compressed monotonically onto the
+/// nearest gamut boundary.  Chroma is then scaled toward the neutral axis
+/// of that lightness until every component fits.  Finite input always
+/// produces a finite result inside `0..=1`.
+fn perceptual_compress(rgb: [f64; 3]) -> [f64; 3] {
+    if rgb.iter().all(|v| (0.0..=1.0).contains(v)) { return rgb; }
+    let y = luma(rgb);
+    let neutral = lightness_to_luma(perceptual_lightness(y).clamp(0.0, 100.0));
+    let mut t: f64 = 1.0;
+    for i in 0..3 {
+        let d = rgb[i] - y;
+        if d > 0.0 { t = t.min((1.0 - neutral) / d); }
+        else if d < 0.0 { t = t.min((0.0 - neutral) / d); }
+    }
+    let t = t.clamp(0.0, 1.0);
+    [0, 1, 2].map(|i| (neutral + t * (rgb[i] - y)).clamp(0.0, 1.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,4 +207,60 @@ mod tests {
     #[test] fn profile_round_trip() { let a=ColorTransform::new(ColorProfile::srgb(),ColorProfile::display_p3()).unwrap(); let b=ColorTransform::new(ColorProfile::display_p3(),ColorProfile::srgb()).unwrap(); let v=[0.2,0.4,0.7]; let w=b.convert_encoded(a.convert_encoded(v,GamutMap::Clip),GamutMap::Clip); for i in 0..3 {assert!((v[i]-w[i]).abs()<1e-6);} }
     #[test] fn d65_d50_is_invertible() { let a=bradford_adaptation(WhitePoint::d65(),WhitePoint::d50()).unwrap(); let b=bradford_adaptation(WhitePoint::d50(),WhitePoint::d65()).unwrap(); let p=[0.3,0.4,0.2]; let q=b.mul_vec(a.mul_vec(p)); for i in 0..3 {assert!((p[i]-q[i]).abs()<1e-10);} }
     #[test] fn invalid_primaries_fail() { let p=ColorProfile {green:Chromaticity::new(0.5,0.25),..ColorProfile::srgb()}; assert!(p.validate().is_err()); }
+
+    #[test]
+    fn perceptual_compress_keeps_in_gamut_componentwise() {
+        for rgb in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 0.5], [0.25, 0.5, 0.75], [0.0, 1.0, 0.0], [0.003, 0.5, 1.0]] {
+            assert_eq!(GamutMap::PerceptualCompress.map(rgb), rgb);
+        }
+    }
+
+    #[test]
+    fn perceptual_compress_preserves_lightness() {
+        for rgb in [[1.4, 0.35, -0.1], [1.2, 0.1, 0.05], [0.9, -0.2, 0.3], [-0.05, 0.4, 1.1]] {
+            let out = GamutMap::PerceptualCompress.map(rgb);
+            let y_in = luma(rgb);
+            let y_out = luma(out);
+            assert!(out.iter().all(|v| (0.0..=1.0).contains(v)), "{rgb:?} -> {out:?}");
+            assert!((y_in - y_out).abs() < 1e-9, "{rgb:?}: luma {y_in} -> {y_out}");
+        }
+    }
+
+    #[test]
+    fn perceptual_compress_highlights_stay_finite_and_monotonic() {
+        // Chromatic highlight ramp crossing the gamut boundary at v = 1.
+        let mut previous = [0.0f64; 3];
+        for i in 0..=60 {
+            let v = 0.5 * 10f64.powf(i as f64 / 10.0);
+            let out = GamutMap::PerceptualCompress.map([v, 0.6 * v, 0.3 * v]);
+            assert!(out.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)), "{v} -> {out:?}");
+            assert!(out.iter().zip(previous).all(|(a, b)| *a >= b), "not monotonic at {v}: {previous:?} -> {out:?}");
+            previous = out;
+        }
+        // Achromatic highlight ramp.
+        let mut last = 0.0;
+        for i in 0..=40 {
+            let v = 10f64.powf(i as f64 / 10.0);
+            let out = GamutMap::PerceptualCompress.map([v, v, v]);
+            assert!(out.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+            assert!(out[0] >= last, "not monotonic at {v}");
+            last = out[0];
+        }
+    }
+
+    #[test]
+    fn perceptual_compress_handles_extremes() {
+        for rgb in [[1e300, 0.0, 0.0], [-1e300, 0.2, 0.3], [2.0, -1.0, 0.5], [0.0, 0.0, 1.0000001], [-0.0000001, 0.5, 0.5]] {
+            let out = GamutMap::PerceptualCompress.map(rgb);
+            assert!(out.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)), "{rgb:?} -> {out:?}");
+        }
+    }
+
+    #[test]
+    fn gamut_map_tag_round_trip() {
+        for g in [GamutMap::Clip, GamutMap::PreserveLuma, GamutMap::Compress, GamutMap::PerceptualCompress] {
+            assert_eq!(GamutMap::from_tag(g.tag()).unwrap(), g);
+        }
+        assert!(GamutMap::from_tag(4).is_err());
+    }
 }
