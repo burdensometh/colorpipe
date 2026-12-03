@@ -1,5 +1,7 @@
+use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
-use crate::codec::{decode_portable,encode_portable,PortableFormat};
+use crate::codec::{decode_portable,encode_portable,encode_portable_to_file_atomic,encode_portable_to_writer,PortableFormat};
 use crate::color::{ColorTransform,TransferFn};
 use crate::composite::{composite_layers,Layer};
 use crate::config::{crc32,RenderConfig};
@@ -18,6 +20,14 @@ impl ColorEngine{
     pub fn composite(&self,width:usize,height:usize,layers:&[Layer])->Result<Image>{let pixels=width.checked_mul(height).ok_or_else(||ColorPipeError::InvalidImage("dimensions overflow".into()))?;if pixels>self.config.max_pixels{return Err(ColorPipeError::ResourceLimit{resource:"composite pixels",limit:self.config.max_pixels,requested:pixels});}composite_layers(width,height,layers,self.config.working,self.config.gamut_map)}
     pub fn render_kernel(&self,image:&Image,kernel:Arc<dyn PixelKernel>,failures:FailureSchedule)->Result<(Image,RenderReceipt)>{self.check_size(image)?;let plan=TilePlan::new(image.width(),image.height(),self.config.tile_width,self.config.tile_height,self.config.halo)?;let(out,committed)=render_tiled(image,&plan,self.config.border,kernel,self.config.workers,failures)?;let receipt=self.receipt(&out,plan.tiles.len(),committed)?;Ok((out,receipt))}
     pub fn encode(&self,image:&Image,format:PortableFormat)->Result<Vec<u8>>{self.check_size(image)?;encode_portable(image,format,self.config.precision)}
+    /// Streams the encoded raster to `writer` one row at a time under the same
+    /// pixel limit as [`Self::encode`].  See
+    /// [`crate::codec::encode_portable_to_writer`] for the interruption
+    /// contract.
+    pub fn encode_to_writer<W:Write>(&self,writer:W,image:&Image,format:PortableFormat,max_row_bytes:usize)->Result<()>{self.check_size(image)?;encode_portable_to_writer(writer,image,format,self.config.precision,max_row_bytes)}
+    /// Atomically publishes a streamed raster at `path`; see
+    /// [`crate::codec::encode_portable_to_file_atomic`].
+    pub fn encode_to_file(&self,path:&Path,image:&Image,format:PortableFormat,max_row_bytes:usize)->Result<()>{self.check_size(image)?;encode_portable_to_file_atomic(path,image,format,self.config.precision,max_row_bytes)}
     pub fn decode(&self,bytes:&[u8])->Result<(Image,PortableFormat)>{let(image,format,_precision)=decode_portable(bytes,self.config.max_pixels)?;Ok((image,format))}
     fn check_size(&self,image:&Image)->Result<()>{if image.len()>self.config.max_pixels{return Err(ColorPipeError::ResourceLimit{resource:"image pixels",limit:self.config.max_pixels,requested:image.len()});}Ok(())}
     fn receipt(&self,image:&Image,tile_count:usize,committed_tiles:Vec<usize>)->Result<RenderReceipt>{let mut bytes=Vec::with_capacity(image.len()*16);for p in image.pixels(){for v in[p.r,p.g,p.b,p.a]{bytes.extend_from_slice(&v.to_bits().to_le_bytes());}}let cfg=self.config.encode_v2()?;Ok(RenderReceipt{width:image.width(),height:image.height(),tile_count,committed_tiles,pixel_crc32:crc32(&bytes),config_crc32:crc32(&cfg)})}

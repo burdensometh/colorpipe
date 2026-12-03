@@ -18,6 +18,7 @@ The public library exposes four complete paths:
 - Every tile core covers an output pixel exactly once. Halo pixels are sampled according to an explicit clamp, mirror, or transparent border rule.
 - Worker completion order is not publication order. Tile results are committed by stable tile id only after every tile succeeds.
 - Portable raster decoders enforce a caller-supplied pixel limit before allocating the image.
+- Portable raster encoders stream one scan line at a time through `PortableRowWriter`. A caller-supplied `max_row_bytes` cap is checked before the header is written, so a rejected encode touches nothing and peak encoder buffering is the row size, independent of image height. Sixteen-bit samples are big-endian. An interrupted write leaves at most a prefix of the raster, which the exact-length decoder check refuses to accept as an image; `encode_portable_to_file_atomic` writes a temporary sibling and renames it into place so a final path only ever holds a complete raster. The in-memory `encode_portable` drives the same row writer, so both paths produce identical bytes.
 - Configuration v2 carries a CRC32 and explicit white points. The v1 reader supplies its historical D65 and maximum-image defaults.
 
 ## Verification
