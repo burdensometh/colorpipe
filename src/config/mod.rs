@@ -284,6 +284,15 @@ mod tests {
     }
 
     #[test]
+    fn premultiplied_declaration_survives_v2_round_trip() {
+        let config = RenderConfig { alpha_mode: AlphaMode::Premultiplied, tile_width: 11, ..Default::default() };
+        let encoded = config.encode_v2().unwrap();
+        let decoded = RenderConfig::decode(&encoded, 4096).unwrap();
+        assert_eq!(decoded.alpha_mode, AlphaMode::Premultiplied);
+        assert_eq!(decoded, config);
+    }
+
+    #[test]
     fn checksum_rejects_corruption() {
         let mut bytes = RenderConfig::default().encode_v2().unwrap();
         bytes[20] ^= 0x40;

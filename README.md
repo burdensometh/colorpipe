@@ -13,7 +13,11 @@ The public library exposes four complete paths:
 
 ## Contracts
 
-- Component values must be finite. Alpha is always in `0..=1`; alpha-zero pixels canonicalize to transparent black.
+- Component values must be finite. Alpha is always in `0..=1`; alpha-zero pixels canonicalize to transparent black in whichever representation they are stored.
+- Every `Image` carries an explicit `AlphaMode` declaration (`Straight` or `Premultiplied`). Each layer independently declares its own representation; callers move between representations only through `Image::to_representation`, which applies a premultiply at most once. Same-representation conversions are pixel-exact.
+- Working-space compositing normalizes every layer to straight pixels from its own declaration, blends in a straight linear accumulator, and applies the configured output representation exactly once at the composite exit. The composite result therefore preserves the configuration's declaration and is equivalent to the straight reference when viewed as straight pixels.
+- Tile rendering and the scalar reference both operate on straight components: a premultiplied image is converted once at the entry and its declared representation is restored at the exit, so tiled output carries the same `AlphaMode` and stays reference-equivalent.
+- PPM/PAM interchange always carries straight samples. `encode_portable` unpremultiplies a premultiplied image once at the boundary (alpha is never re-applied), and every decoded image is declared `Straight`.
 - Color mixing happens in a linear working profile. Transfer curves are decoded before matrix conversion and encoded only at the output boundary.
 - Every tile core covers an output pixel exactly once. Halo pixels are sampled according to an explicit clamp, mirror, or transparent border rule.
 - Worker completion order is not publication order. Tile results are committed by stable tile id only after every tile succeeds.

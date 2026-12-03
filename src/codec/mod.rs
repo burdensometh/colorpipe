@@ -1,10 +1,18 @@
 use crate::config::Precision;
 use crate::error::{ColorPipeError,Result};
-use crate::pixel::{dequantize_u16,dequantize_u8,quantize_u16,quantize_u8,Image,Rgba};
+use crate::pixel::{dequantize_u16,dequantize_u8,quantize_u16,quantize_u8,AlphaMode,Image,Rgba};
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]pub enum PortableFormat{Ppm,Pam}
 
+/// PPM/PAM samples are always straight (non-premultiplied) color. A premultiplied
+/// image is converted to straight exactly once at this boundary, so encoding and
+/// later decoding never apply alpha a second time.
 pub fn encode_portable(image:&Image,format:PortableFormat,precision:Precision)->Result<Vec<u8>>{
+    let straight=if image.alpha_mode()==AlphaMode::Premultiplied{image.to_straight()}else{image.clone()};
+    encode_straight(&straight,format,precision)
+}
+
+fn encode_straight(image:&Image,format:PortableFormat,precision:Precision)->Result<Vec<u8>>{
     match(format,precision){(PortableFormat::Ppm,Precision::U8)=>encode_ppm(image,false),(PortableFormat::Ppm,Precision::U16)=>encode_ppm(image,true),(PortableFormat::Pam,Precision::U8)=>encode_pam(image,false),(PortableFormat::Pam,Precision::U16)=>encode_pam(image,true),(_,Precision::F32)=>Err(ColorPipeError::Encode("portable pixmaps do not support f32 samples".into()))}
 }
 
@@ -51,4 +59,7 @@ fn parse_str_usize(s:&str,label:&str)->Result<usize>{s.parse().map_err(|_|ColorP
 struct TokenScanner<'a>{bytes:&'a[u8],pos:usize,last_delimiter:Option<usize>}
 impl<'a>TokenScanner<'a>{fn new(bytes:&'a[u8])->Self{Self{bytes,pos:0,last_delimiter:None}}fn skip_ws_comments(&mut self){loop{while self.pos<self.bytes.len()&&self.bytes[self.pos].is_ascii_whitespace(){self.pos+=1;}if self.pos<self.bytes.len()&&self.bytes[self.pos]==b'#'{while self.pos<self.bytes.len()&&self.bytes[self.pos]!=b'\n'{self.pos+=1;}continue;}break;}}fn token(&mut self)->Result<&'a[u8]>{self.skip_ws_comments();let start=self.pos;while self.pos<self.bytes.len()&&!self.bytes[self.pos].is_ascii_whitespace()&&self.bytes[self.pos]!=b'#'{self.pos+=1;}if start==self.pos{return Err(ColorPipeError::Decode("expected header token".into()));}self.last_delimiter=Some(self.pos);Ok(&self.bytes[start..self.pos])}fn raster_after_required_separator(&self)->Result<&'a[u8]>{let pos=self.last_delimiter.ok_or_else(||ColorPipeError::Decode("header has no final token".into()))?;if pos>=self.bytes.len()||!self.bytes[pos].is_ascii_whitespace(){return Err(ColorPipeError::Decode("header is not separated from raster".into()));}let end=if self.bytes[pos]==b'\r'&&self.bytes.get(pos+1)==Some(&b'\n'){pos+2}else{pos+1};Ok(&self.bytes[end..])}}
 
-#[cfg(test)]mod tests{use super::*;#[test]fn pam_round_trip_preserves_alpha(){let image=Image::from_pixels(2,1,vec![Rgba::new(0.2,0.4,0.6,0.3),Rgba::WHITE]).unwrap();let bytes=encode_portable(&image,PortableFormat::Pam,Precision::U16).unwrap();let(decoded,format,precision)=decode_portable(&bytes,10).unwrap();assert_eq!(format,PortableFormat::Pam);assert_eq!(precision,Precision::U16);assert!((decoded.get(0,0).unwrap().a-0.3).abs()<2e-5);}#[test]fn ppm_allows_comments(){let mut bytes=b"P6\n# hello\n1 1\n255\n".to_vec();bytes.extend_from_slice(&[10,20,30]);assert!(decode_portable(&bytes,1).is_ok());}#[test]fn limit_before_allocation(){let bytes=b"P6\n100 100\n255\n";assert!(matches!(decode_portable(bytes,10),Err(ColorPipeError::ResourceLimit{..})));}}
+#[cfg(test)]mod tests{use super::*;use crate::pixel::AlphaMode;#[test]fn pam_round_trip_preserves_alpha(){let image=Image::from_pixels(2,1,vec![Rgba::new(0.2,0.4,0.6,0.3),Rgba::WHITE]).unwrap();let bytes=encode_portable(&image,PortableFormat::Pam,Precision::U16).unwrap();let(decoded,format,precision)=decode_portable(&bytes,10).unwrap();assert_eq!(format,PortableFormat::Pam);assert_eq!(precision,Precision::U16);assert!((decoded.get(0,0).unwrap().a-0.3).abs()<2e-5);}#[test]fn ppm_allows_comments(){let mut bytes=b"P6\n# hello\n1 1\n255\n".to_vec();bytes.extend_from_slice(&[10,20,30]);assert!(decode_portable(&bytes,1).is_ok());}#[test]fn limit_before_allocation(){let bytes=b"P6\n100 100\n255\n";assert!(matches!(decode_portable(bytes,10),Err(ColorPipeError::ResourceLimit{..})));}
+#[test]fn premultiplied_encode_does_not_reapply_alpha(){let straight=Rgba::new(0.8,0.4,0.2,0.5);let premul=Image::from_pixels_represented(1,1,vec![straight.premultiply()],AlphaMode::Premultiplied).unwrap();let straight_image=Image::from_pixels(1,1,vec![straight]).unwrap();// Both must serialize the same straight samples: alpha is applied exactly once.
+let a=encode_portable(&premul,PortableFormat::Pam,Precision::U16).unwrap();let b=encode_portable(&straight_image,PortableFormat::Pam,Precision::U16).unwrap();assert_eq!(a,b);let(decoded,_,_)=decode_portable(&a,1).unwrap();assert_eq!(decoded.alpha_mode(),AlphaMode::Straight);let q=decoded.get(0,0).unwrap();assert!((q.r-straight.r).abs()<2e-5&&(q.a-straight.a).abs()<2e-5);}
+#[test]fn premultiplied_transparent_black_encodes_as_zero(){let image=Image::from_pixels_represented(1,1,vec![Rgba::TRANSPARENT],AlphaMode::Premultiplied).unwrap();let bytes=encode_portable(&image,PortableFormat::Pam,Precision::U8).unwrap();assert!(bytes.ends_with(&[0,0,0,0]));}}
