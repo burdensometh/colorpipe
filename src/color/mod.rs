@@ -2,7 +2,7 @@ mod matrix;
 mod transfer;
 
 pub use matrix::Matrix3;
-pub use transfer::TransferFn;
+pub use transfer::{ChannelCurves, Curve, TransferCurve, TransferFn, MAX_CURVE_TABLE_ENTRIES, MIN_CURVE_TABLE_ENTRIES};
 
 use crate::error::{ColorPipeError, Result};
 
@@ -33,31 +33,78 @@ impl WhitePoint {
     pub const fn d50() -> Self { Self::new(0.34567, 0.35850) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColorProfile {
     pub red: Chromaticity,
     pub green: Chromaticity,
     pub blue: Chromaticity,
     pub white: WhitePoint,
+    /// Legacy single-curve view (v1/v2 semantics).  Every profile built from
+    /// v1/v2 bytes keeps this equal to all three [`ColorProfile::curves`].
     pub transfer: TransferFn,
+    /// Configuration v3: one independent transfer curve per channel (R,G,B).
+    pub curves: ChannelCurves,
 }
 
 impl ColorProfile {
     pub const fn srgb() -> Self {
-        Self { red: Chromaticity::new(0.64, 0.33), green: Chromaticity::new(0.30, 0.60), blue: Chromaticity::new(0.15, 0.06), white: WhitePoint::d65(), transfer: TransferFn::Srgb }
+        Self {
+            red: Chromaticity::new(0.64, 0.33), green: Chromaticity::new(0.30, 0.60), blue: Chromaticity::new(0.15, 0.06),
+            white: WhitePoint::d65(), transfer: TransferFn::Srgb,
+            curves: ChannelCurves { r: TransferCurve::Srgb, g: TransferCurve::Srgb, b: TransferCurve::Srgb },
+        }
     }
-    pub const fn linear_srgb() -> Self { Self { transfer: TransferFn::Linear, ..Self::srgb() } }
+    pub const fn linear_srgb() -> Self {
+        Self {
+            red: Chromaticity::new(0.64, 0.33), green: Chromaticity::new(0.30, 0.60), blue: Chromaticity::new(0.15, 0.06),
+            white: WhitePoint::d65(), transfer: TransferFn::Linear,
+            curves: ChannelCurves { r: TransferCurve::Linear, g: TransferCurve::Linear, b: TransferCurve::Linear },
+        }
+    }
     pub const fn display_p3() -> Self {
-        Self { red: Chromaticity::new(0.68, 0.32), green: Chromaticity::new(0.265, 0.690), blue: Chromaticity::new(0.150, 0.060), white: WhitePoint::d65(), transfer: TransferFn::Srgb }
+        Self {
+            red: Chromaticity::new(0.68, 0.32), green: Chromaticity::new(0.265, 0.690), blue: Chromaticity::new(0.150, 0.060),
+            white: WhitePoint::d65(), transfer: TransferFn::Srgb,
+            curves: ChannelCurves { r: TransferCurve::Srgb, g: TransferCurve::Srgb, b: TransferCurve::Srgb },
+        }
     }
     pub const fn rec2020() -> Self {
-        Self { red: Chromaticity::new(0.708, 0.292), green: Chromaticity::new(0.170, 0.797), blue: Chromaticity::new(0.131, 0.046), white: WhitePoint::d65(), transfer: TransferFn::Rec709 }
+        Self {
+            red: Chromaticity::new(0.708, 0.292), green: Chromaticity::new(0.170, 0.797), blue: Chromaticity::new(0.131, 0.046),
+            white: WhitePoint::d65(), transfer: TransferFn::Rec709,
+            curves: ChannelCurves { r: TransferCurve::Rec709, g: TransferCurve::Rec709, b: TransferCurve::Rec709 },
+        }
     }
-    pub fn validate(self) -> Result<()> {
+
+    /// Build a profile from the legacy single transfer curve; all three
+    /// per-channel curves are identical, which is the v1/v2 migration shape.
+    pub fn from_single_transfer(red: Chromaticity, green: Chromaticity, blue: Chromaticity, white: WhitePoint, transfer: TransferFn) -> Self {
+        Self { red, green, blue, white, transfer, curves: ChannelCurves::named(transfer) }
+    }
+
+    /// Build a v3 profile with independent per-channel curves.  The legacy
+    /// [`ColorProfile::transfer`] field is kept as a deterministic shadow
+    /// (the uniform named curve when possible, otherwise `Linear`).
+    pub fn with_curves(red: Chromaticity, green: Chromaticity, blue: Chromaticity, white: WhitePoint, curves: ChannelCurves) -> Self {
+        let transfer = curves.uniform_transfer().unwrap_or(TransferFn::Linear);
+        Self { red, green, blue, white, transfer, curves }
+    }
+
+    /// Return a clone whose transfer is forced to linear light on every
+    /// channel, as required for the working profile.
+    pub fn linearized(&self) -> Self {
+        let mut profile = self.clone();
+        profile.transfer = TransferFn::Linear;
+        profile.curves = ChannelCurves::uniform(TransferCurve::Linear);
+        profile
+    }
+
+    pub fn validate(&self) -> Result<()> {
         self.red.validate("red")?;
         self.green.validate("green")?;
         self.blue.validate("blue")?;
         self.white.validate("white")?;
+        self.curves.validate()?;
         let area = signed_area(self.red, self.green, self.blue);
         if area <= 1.0e-4 {
             return Err(ColorPipeError::InvalidProfile("primaries must be non-collinear and counter-clockwise".into()));
@@ -66,7 +113,7 @@ impl ColorProfile {
         self.rgb_to_xyz()?;
         Ok(())
     }
-    pub fn rgb_to_xyz(self) -> Result<Matrix3> {
+    pub fn rgb_to_xyz(&self) -> Result<Matrix3> {
         let r = self.red.xyz_y1();
         let g = self.green.xyz_y1();
         let b = self.blue.xyz_y1();
@@ -77,7 +124,7 @@ impl ColorProfile {
         }
         Ok(primaries.mul(Matrix3::diagonal(scale)))
     }
-    pub fn xyz_to_rgb(self) -> Result<Matrix3> { self.rgb_to_xyz()?.inverse() }
+    pub fn xyz_to_rgb(&self) -> Result<Matrix3> { self.rgb_to_xyz()?.inverse() }
 }
 
 fn signed_area(a: Chromaticity, b: Chromaticity, c: Chromaticity) -> f32 {
@@ -98,7 +145,7 @@ impl GamutMap {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ColorTransform {
     pub source: ColorProfile,
     pub destination: ColorProfile,
@@ -114,13 +161,21 @@ impl ColorTransform {
         let xyz_to_destination = destination.xyz_to_rgb()?;
         Ok(Self { source, destination, linear_matrix: xyz_to_destination.mul(adaptation).mul(source_to_xyz) })
     }
-    pub fn convert_encoded(self, rgb: [f64; 3], gamut: GamutMap) -> [f64; 3] {
-        let linear = rgb.map(|v| self.source.transfer.decode(v));
+    pub fn convert_encoded(&self, rgb: [f64; 3], gamut: GamutMap) -> [f64; 3] {
+        let linear = [
+            self.source.curves[0].decode(rgb[0]),
+            self.source.curves[1].decode(rgb[1]),
+            self.source.curves[2].decode(rgb[2]),
+        ];
         let target_linear = gamut.map(self.linear_matrix.mul_vec(linear));
-        target_linear.map(|v| self.destination.transfer.encode(v))
+        [
+            self.destination.curves[0].encode(target_linear[0]),
+            self.destination.curves[1].encode(target_linear[1]),
+            self.destination.curves[2].encode(target_linear[2]),
+        ]
     }
-    pub fn convert_linear(self, rgb: [f64; 3], gamut: GamutMap) -> [f64; 3] { gamut.map(self.linear_matrix.mul_vec(rgb)) }
-    pub fn matrix(self) -> Matrix3 { self.linear_matrix }
+    pub fn convert_linear(&self, rgb: [f64; 3], gamut: GamutMap) -> [f64; 3] { gamut.map(self.linear_matrix.mul_vec(rgb)) }
+    pub fn matrix(&self) -> Matrix3 { self.linear_matrix }
 }
 
 pub fn bradford_adaptation(source: WhitePoint, destination: WhitePoint) -> Result<Matrix3> {

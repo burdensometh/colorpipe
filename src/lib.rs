@@ -18,4 +18,5 @@ pub mod tile;
 
 pub use engine::{ColorEngine, RenderReceipt};
 pub use error::{ColorPipeError, Result};
+pub use color::{ChannelCurves, Curve, TransferCurve};
 
