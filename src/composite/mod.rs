@@ -1,4 +1,4 @@
-use crate::color::{ColorProfile, ColorTransform, GamutMap, TransferFn};
+use crate::color::{ColorProfile, ColorTransform, GamutMap};
 use crate::error::{ColorPipeError, Result};
 use crate::pixel::{AlphaMode, Image, Rgba};
 
@@ -55,8 +55,8 @@ pub fn composite_layers(width:usize,height:usize,layers:&[Layer],working:ColorPr
     let mut output=Image::new(width,height,Rgba::TRANSPARENT)?;
     for layer in layers{
         layer.validate()?;
-        let linear_working=ColorProfile{transfer:TransferFn::Linear,..working};
-        let transform=ColorTransform::new(layer.profile,linear_working)?;
+        let linear_working=working.clone().linear_light();
+        let transform=ColorTransform::new(layer.profile.clone(),linear_working)?;
         for sy in 0..layer.image.height(){
             let dy=sy as isize+layer.offset_y;if dy<0||dy>=height as isize{continue;}
             for sx in 0..layer.image.width(){

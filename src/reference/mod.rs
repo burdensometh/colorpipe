@@ -1,7 +1,7 @@
 //! Deliberately scalar f64 reference operations.  These functions do not call
 //! the optimized tile or compositor paths and are suitable as an oracle for
 //! synthetic workloads.
-use crate::color::{ColorProfile,Matrix3,TransferFn};
+use crate::color::{ColorProfile,Matrix3};
 use crate::error::Result;
 use crate::pixel::{Image,Rgba};
 use crate::tile::{sample_border,BorderMode};
@@ -16,6 +16,6 @@ pub fn max_abs_error(a:&Image,b:&Image)->Result<f64>{if a.width()!=b.width()||a.
 
 pub fn matrix_condition_proxy(m:Matrix3)->Result<f64>{let inv=m.inverse()?;let norm=|x:Matrix3|x.m.iter().map(|r|r.iter().map(|v|v.abs()).sum::<f64>()).fold(0.0,f64::max);Ok(norm(m)*norm(inv))}
 
-pub fn linear_profile(profile:ColorProfile)->ColorProfile{ColorProfile{transfer:TransferFn::Linear,..profile}}
+pub fn linear_profile(profile:ColorProfile)->ColorProfile{profile.linear_light()}
 
 #[cfg(test)]mod tests{use super::*;use crate::composite::source_over;#[test]fn compositor_matches_reference(){let f=Rgba::new(0.8,0.1,0.3,0.37);let b=Rgba::new(0.2,0.5,0.9,0.62);let a=source_over(f,b).unwrap();let r=source_over_f64(f,b);for(x,y)in[(a.r,r.r),(a.g,r.g),(a.b,r.b),(a.a,r.a)]{assert!((x-y).abs()<1e-6);}}}

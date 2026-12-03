@@ -1,8 +1,11 @@
 mod matrix;
 mod transfer;
 
+pub mod icc;
+
 pub use matrix::Matrix3;
-pub use transfer::TransferFn;
+pub use transfer::{ParametricTrc, TransferFn};
+pub use icc::{parse_icc, parse_matrix_trc_icc, parse_icc_color_profile, IccProfile, IccTrc};
 
 use crate::error::{ColorPipeError, Result};
 
@@ -33,40 +36,100 @@ impl WhitePoint {
     pub const fn d50() -> Self { Self::new(0.34567, 0.35850) }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ColorProfile {
     pub red: Chromaticity,
     pub green: Chromaticity,
     pub blue: Chromaticity,
     pub white: WhitePoint,
     pub transfer: TransferFn,
+    /// When present, this exact RGB-linear -> XYZ matrix (referenced to
+    /// [`Self::white`]) supersedes chromaticity-derived matrix construction.
+    /// Matrix/TRC ICC input populates this with the decoded `rXYZ/gXYZ/bXYZ`
+    /// tags, which are D50-referenced PCS matrices.
+    pub matrix: Option<Matrix3>,
+    /// Optional per-channel TRCs for ICC profiles whose `rTRC/gTRC/bTRC`
+    /// differ.  When `None`, [`Self::transfer`] applies to all channels.
+    pub channel_transfer: Option<[TransferFn; 3]>,
 }
 
 impl ColorProfile {
     pub const fn srgb() -> Self {
-        Self { red: Chromaticity::new(0.64, 0.33), green: Chromaticity::new(0.30, 0.60), blue: Chromaticity::new(0.15, 0.06), white: WhitePoint::d65(), transfer: TransferFn::Srgb }
+        Self { red: Chromaticity::new(0.64, 0.33), green: Chromaticity::new(0.30, 0.60), blue: Chromaticity::new(0.15, 0.06), white: WhitePoint::d65(), transfer: TransferFn::Srgb, matrix: None, channel_transfer: None }
     }
-    pub const fn linear_srgb() -> Self { Self { transfer: TransferFn::Linear, ..Self::srgb() } }
+    pub const fn linear_srgb() -> Self {
+        Self { red: Chromaticity::new(0.64, 0.33), green: Chromaticity::new(0.30, 0.60), blue: Chromaticity::new(0.15, 0.06), white: WhitePoint::d65(), transfer: TransferFn::Linear, matrix: None, channel_transfer: None }
+    }
     pub const fn display_p3() -> Self {
-        Self { red: Chromaticity::new(0.68, 0.32), green: Chromaticity::new(0.265, 0.690), blue: Chromaticity::new(0.150, 0.060), white: WhitePoint::d65(), transfer: TransferFn::Srgb }
+        Self { red: Chromaticity::new(0.68, 0.32), green: Chromaticity::new(0.265, 0.690), blue: Chromaticity::new(0.150, 0.060), white: WhitePoint::d65(), transfer: TransferFn::Srgb, matrix: None, channel_transfer: None }
     }
     pub const fn rec2020() -> Self {
-        Self { red: Chromaticity::new(0.708, 0.292), green: Chromaticity::new(0.170, 0.797), blue: Chromaticity::new(0.131, 0.046), white: WhitePoint::d65(), transfer: TransferFn::Rec709 }
+        Self { red: Chromaticity::new(0.708, 0.292), green: Chromaticity::new(0.170, 0.797), blue: Chromaticity::new(0.131, 0.046), white: WhitePoint::d65(), transfer: TransferFn::Rec709, matrix: None, channel_transfer: None }
     }
-    pub fn validate(self) -> Result<()> {
+
+    /// Build a color profile from raw matrix/TRC ICC bytes.
+    pub fn from_icc(bytes: &[u8]) -> Result<Self> {
+        IccProfile::parse(bytes)?.to_color_profile()
+    }
+
+    /// Alias for [`ColorProfile::from_icc`].
+    pub fn from_icc_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_icc(bytes)
+    }
+
+    /// Build a color profile from a parsed ICC profile.
+    pub fn from_icc_profile(icc: &IccProfile) -> Result<Self> {
+        icc.to_color_profile()
+    }
+
+    /// Return the linear-light form of this profile: same primaries, white and
+    /// explicit matrix, with all encoded transfer curves removed.
+    pub fn linear_light(mut self) -> Self {
+        self.transfer = TransferFn::Linear;
+        self.channel_transfer = None;
+        self
+    }
+
+    pub fn validate(&self) -> Result<()> {
         self.red.validate("red")?;
         self.green.validate("green")?;
         self.blue.validate("blue")?;
         self.white.validate("white")?;
+        if let Some(matrix) = &self.matrix {
+            let det = matrix.determinant();
+            if !det.is_finite() || det.abs() < 1.0e-12 {
+                return Err(ColorPipeError::SingularMatrix);
+            }
+            self.transfer.validate_curve()?;
+            if let Some(channels) = &self.channel_transfer {
+                for curve in channels {
+                    curve.validate_curve()?;
+                }
+            }
+            self.rgb_to_xyz()?;
+            return Ok(());
+        }
         let area = signed_area(self.red, self.green, self.blue);
         if area <= 1.0e-4 {
             return Err(ColorPipeError::InvalidProfile("primaries must be non-collinear and counter-clockwise".into()));
         }
-        if let TransferFn::Gamma(g) = self.transfer { TransferFn::from_tag(2, g)?; }
+        self.transfer.validate_curve()?;
+        if let Some(channels) = &self.channel_transfer {
+            for curve in channels {
+                curve.validate_curve()?;
+            }
+        }
         self.rgb_to_xyz()?;
         Ok(())
     }
-    pub fn rgb_to_xyz(self) -> Result<Matrix3> {
+    pub fn rgb_to_xyz(&self) -> Result<Matrix3> {
+        if let Some(matrix) = self.matrix {
+            let det = matrix.determinant();
+            if !det.is_finite() || det.abs() < 1.0e-12 {
+                return Err(ColorPipeError::SingularMatrix);
+            }
+            return Ok(matrix);
+        }
         let r = self.red.xyz_y1();
         let g = self.green.xyz_y1();
         let b = self.blue.xyz_y1();
@@ -77,7 +140,25 @@ impl ColorProfile {
         }
         Ok(primaries.mul(Matrix3::diagonal(scale)))
     }
-    pub fn xyz_to_rgb(self) -> Result<Matrix3> { self.rgb_to_xyz()?.inverse() }
+    pub fn xyz_to_rgb(&self) -> Result<Matrix3> { self.rgb_to_xyz()?.inverse() }
+
+    /// Decode encoded component values to linear light using the profile's
+    /// shared or per-channel TRCs.
+    pub fn decode_encoded(&self, rgb: [f64; 3]) -> [f64; 3] {
+        match &self.channel_transfer {
+            Some(ch) => [ch[0].decode(rgb[0]), ch[1].decode(rgb[1]), ch[2].decode(rgb[2])],
+            None => rgb.map(|v| self.transfer.decode(v)),
+        }
+    }
+
+    /// Encode linear-light component values using the profile's shared or
+    /// per-channel TRCs.
+    pub fn encode_linear(&self, linear: [f64; 3]) -> [f64; 3] {
+        match &self.channel_transfer {
+            Some(ch) => [ch[0].encode(linear[0]), ch[1].encode(linear[1]), ch[2].encode(linear[2])],
+            None => linear.map(|v| self.transfer.encode(v)),
+        }
+    }
 }
 
 fn signed_area(a: Chromaticity, b: Chromaticity, c: Chromaticity) -> f32 {
@@ -98,7 +179,7 @@ impl GamutMap {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ColorTransform {
     pub source: ColorProfile,
     pub destination: ColorProfile,
@@ -114,13 +195,13 @@ impl ColorTransform {
         let xyz_to_destination = destination.xyz_to_rgb()?;
         Ok(Self { source, destination, linear_matrix: xyz_to_destination.mul(adaptation).mul(source_to_xyz) })
     }
-    pub fn convert_encoded(self, rgb: [f64; 3], gamut: GamutMap) -> [f64; 3] {
-        let linear = rgb.map(|v| self.source.transfer.decode(v));
+    pub fn convert_encoded(&self, rgb: [f64; 3], gamut: GamutMap) -> [f64; 3] {
+        let linear = self.source.decode_encoded(rgb);
         let target_linear = gamut.map(self.linear_matrix.mul_vec(linear));
-        target_linear.map(|v| self.destination.transfer.encode(v))
+        self.destination.encode_linear(target_linear)
     }
-    pub fn convert_linear(self, rgb: [f64; 3], gamut: GamutMap) -> [f64; 3] { gamut.map(self.linear_matrix.mul_vec(rgb)) }
-    pub fn matrix(self) -> Matrix3 { self.linear_matrix }
+    pub fn convert_linear(&self, rgb: [f64; 3], gamut: GamutMap) -> [f64; 3] { gamut.map(self.linear_matrix.mul_vec(rgb)) }
+    pub fn matrix(&self) -> Matrix3 { self.linear_matrix }
 }
 
 pub fn bradford_adaptation(source: WhitePoint, destination: WhitePoint) -> Result<Matrix3> {
@@ -164,4 +245,19 @@ mod tests {
     #[test] fn profile_round_trip() { let a=ColorTransform::new(ColorProfile::srgb(),ColorProfile::display_p3()).unwrap(); let b=ColorTransform::new(ColorProfile::display_p3(),ColorProfile::srgb()).unwrap(); let v=[0.2,0.4,0.7]; let w=b.convert_encoded(a.convert_encoded(v,GamutMap::Clip),GamutMap::Clip); for i in 0..3 {assert!((v[i]-w[i]).abs()<1e-6);} }
     #[test] fn d65_d50_is_invertible() { let a=bradford_adaptation(WhitePoint::d65(),WhitePoint::d50()).unwrap(); let b=bradford_adaptation(WhitePoint::d50(),WhitePoint::d65()).unwrap(); let p=[0.3,0.4,0.2]; let q=b.mul_vec(a.mul_vec(p)); for i in 0..3 {assert!((p[i]-q[i]).abs()<1e-10);} }
     #[test] fn invalid_primaries_fail() { let p=ColorProfile {green:Chromaticity::new(0.5,0.25),..ColorProfile::srgb()}; assert!(p.validate().is_err()); }
+    #[test] fn explicit_icc_matrix_white_adapts_into_d65() {
+        // Canonical D50-adapted sRGB matrix + identity-ish test curve (gamma 2.2).
+        let m = Matrix3::new([
+            [0.4360747, 0.3850649, 0.1430804],
+            [0.2225045, 0.7168786, 0.0606169],
+            [0.0139322, 0.0971045, 0.7141733],
+        ]).unwrap();
+        let src = ColorProfile {
+            red: Chromaticity::new(0.648, 0.330), green: Chromaticity::new(0.321, 0.596), blue: Chromaticity::new(0.154, 0.060),
+            white: WhitePoint::d50(), transfer: TransferFn::Gamma(2.2), matrix: Some(m), channel_transfer: None,
+        };
+        let tx = ColorTransform::new(src, ColorProfile::linear_srgb()).unwrap();
+        let out = tx.convert_encoded([1.0, 1.0, 1.0], GamutMap::Clip);
+        for c in out { assert!((c - 1.0).abs() < 5e-3, "white adapted output {out:?}"); }
+    }
 }
