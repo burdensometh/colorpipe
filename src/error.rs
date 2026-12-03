@@ -14,6 +14,7 @@ pub enum ColorPipeError {
     ResourceLimit { resource: &'static str, limit: usize, requested: usize },
     Render(String),
     InjectedFailure { tile_id: usize },
+    StageFailure { stage: usize },
 }
 
 impl Display for ColorPipeError {
@@ -31,6 +32,7 @@ impl Display for ColorPipeError {
             }
             Self::Render(v) => write!(f, "render error: {v}"),
             Self::InjectedFailure { tile_id } => write!(f, "injected failure at tile {tile_id}"),
+            Self::StageFailure { stage } => write!(f, "injected failure in filter stage {stage}"),
         }
     }
 }

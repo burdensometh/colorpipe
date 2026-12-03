@@ -5,7 +5,7 @@ use crate::composite::{composite_layers,Layer};
 use crate::config::{crc32,RenderConfig};
 use crate::error::{ColorPipeError,Result};
 use crate::pixel::{AlphaMode,Image,Rgba};
-use crate::tile::{render_tiled,FailureSchedule,PixelKernel,TilePlan};
+use crate::tile::{render_tiled,render_tiled_staged,ComposedFilter,FailureSchedule,PixelKernel,Stage,TilePlan};
 
 #[derive(Debug,Clone,PartialEq,Eq)]pub struct RenderReceipt{pub width:usize,pub height:usize,pub tile_count:usize,pub committed_tiles:Vec<usize>,pub pixel_crc32:u32,pub config_crc32:u32}
 
@@ -17,6 +17,12 @@ impl ColorEngine{
     pub fn convert_working_to_output(&self,image:&Image)->Result<Image>{self.check_size(image)?;let mut out=image.clone();for p in out.pixels_mut(){let straight=if self.config.alpha_mode==AlphaMode::Premultiplied{p.unpremultiply()}else{*p};let q=straight.with_rgb64(self.working_to_output.convert_encoded(straight.rgb64(),self.config.gamut_map));*p=if self.config.alpha_mode==AlphaMode::Premultiplied{q.premultiply()}else{q};}Ok(out)}
     pub fn composite(&self,width:usize,height:usize,layers:&[Layer])->Result<Image>{let pixels=width.checked_mul(height).ok_or_else(||ColorPipeError::InvalidImage("dimensions overflow".into()))?;if pixels>self.config.max_pixels{return Err(ColorPipeError::ResourceLimit{resource:"composite pixels",limit:self.config.max_pixels,requested:pixels});}composite_layers(width,height,layers,self.config.working,self.config.gamut_map)}
     pub fn render_kernel(&self,image:&Image,kernel:Arc<dyn PixelKernel>,failures:FailureSchedule)->Result<(Image,RenderReceipt)>{self.check_size(image)?;let plan=TilePlan::new(image.width(),image.height(),self.config.tile_width,self.config.tile_height,self.config.halo)?;let(out,committed)=render_tiled(image,&plan,self.config.border,kernel,self.config.workers,failures)?;let receipt=self.receipt(&out,plan.tiles.len(),committed)?;Ok((out,receipt))}
+    /// Renders an ordered, composable multi-stage filter.
+    ///
+    /// The effective halo is the sum of the stage radii, and the plan is
+    /// validated against it.  Any configured stage or tile failure aborts the
+    /// whole render; no partial image is returned.
+    pub fn render_filter(&self,image:&Image,filter:ComposedFilter,failures:FailureSchedule)->Result<(Image,RenderReceipt)>{self.check_size(image)?;let plan=TilePlan::new(image.width(),image.height(),self.config.tile_width,self.config.tile_height,self.config.halo)?;let filter:Arc<dyn Stage>=Arc::new(filter);let(out,committed)=render_tiled_staged(image,&plan,self.config.border,filter,self.config.workers,failures)?;let receipt=self.receipt(&out,plan.tiles.len(),committed)?;Ok((out,receipt))}
     pub fn encode(&self,image:&Image,format:PortableFormat)->Result<Vec<u8>>{self.check_size(image)?;encode_portable(image,format,self.config.precision)}
     pub fn decode(&self,bytes:&[u8])->Result<(Image,PortableFormat)>{let(image,format,_precision)=decode_portable(bytes,self.config.max_pixels)?;Ok((image,format))}
     fn check_size(&self,image:&Image)->Result<()>{if image.len()>self.config.max_pixels{return Err(ColorPipeError::ResourceLimit{resource:"image pixels",limit:self.config.max_pixels,requested:image.len()});}Ok(())}
