@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BorderMode"],"fn":["render_tile","render_tiled","sample_border"],"struct":["BoxBlur","FailureSchedule","IdentityKernel","KernelKey","Rect","TilePlan","TileResult","TileSpec"],"trait":["PixelKernel"]};

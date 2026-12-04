@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"constant":["CONFIG_MAGIC","CURRENT_VERSION"],"enum":["Precision"],"fn":["crc32","encode_v1_legacy"],"struct":["RenderConfig"]};

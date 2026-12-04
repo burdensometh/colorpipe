@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["PortableFormat"],"fn":["decode_portable","encode_portable"]};

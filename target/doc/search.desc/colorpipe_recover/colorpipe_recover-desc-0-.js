@@ -1,0 +1,1 @@
+searchState.loadedDescShard("colorpipe_recover", 0, "<code>colorpipe-recover</code> — driver demonstrating recoverable …\nBackend decorator that hard-exits after <code>after</code> durable core …\nReturns the argument unchanged.\nReturns the argument unchanged.\nCalls <code>U::from(self)</code>.\nCalls <code>U::from(self)</code>.")

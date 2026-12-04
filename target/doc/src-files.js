@@ -1,0 +1,2 @@
+createSrcSidebar('[["colorpipe",["",[["codec",[],["mod.rs"]],["color",[],["matrix.rs","mod.rs","transfer.rs"]],["composite",[],["mod.rs"]],["config",[],["mod.rs"]],["engine",[],["mod.rs"]],["pixel",[],["mod.rs"]],["reference",[],["mod.rs"]],["tile",[],["mod.rs"]]],["error.rs","lib.rs","receipt.rs"]]],["colorpipe_demo",["",[],["colorpipe-demo.rs"]]],["colorpipe_recover",["",[],["colorpipe-recover.rs"]]]]');
+//{"start":19,"fragment_lengths":[282,49,55]}

@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["main","make_config","parse_args","print_report","render_to_pam","synthetic_image"],"struct":["Args","CrashStore"]};

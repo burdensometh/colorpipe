@@ -13,6 +13,7 @@ pub enum ColorPipeError {
     Encode(String),
     ResourceLimit { resource: &'static str, limit: usize, requested: usize },
     Render(String),
+    Receipt(String),
     InjectedFailure { tile_id: usize },
 }
 
@@ -30,6 +31,7 @@ impl Display for ColorPipeError {
                 write!(f, "resource limit exceeded for {resource}: {requested} > {limit}")
             }
             Self::Render(v) => write!(f, "render error: {v}"),
+            Self::Receipt(v) => write!(f, "receipt error: {v}"),
             Self::InjectedFailure { tile_id } => write!(f, "injected failure at tile {tile_id}"),
         }
     }

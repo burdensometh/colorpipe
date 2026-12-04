@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["GamutMap","TransferFn"],"fn":["bradford_adaptation"],"struct":["Chromaticity","ColorProfile","ColorTransform","Matrix3"],"type":["WhitePoint"]};

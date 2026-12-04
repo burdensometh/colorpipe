@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["AlphaMode"],"fn":["dequantize_u16","dequantize_u8","quantize_u16","quantize_u8"],"struct":["Image","Rgba"]};

@@ -28,13 +28,30 @@ impl TilePlan{
     pub fn validate_cover(&self)->Result<()> {let mut visits=vec![0u8;self.image_width*self.image_height];for t in &self.tiles{for y in t.core.y..t.core.bottom(){for x in t.core.x..t.core.right(){visits[y*self.image_width+x]=visits[y*self.image_width+x].saturating_add(1);}}}if visits.iter().any(|v|*v!=1){return Err(ColorPipeError::Render("tile cores do not cover every pixel exactly once".into()));}Ok(())}
 }
 
-pub trait PixelKernel:Send+Sync{fn radius(&self)->usize;fn apply(&self,sample:&dyn Fn(isize,isize)->Rgba,x:isize,y:isize)->Rgba;}
+/// Stable identity of a pixel kernel for receipt binding.
+///
+/// The tile plan and configuration describe geometry and color work, but the
+/// kernel itself determines every core pixel.  Receipts therefore bind a
+/// `KernelKey` as well: built-in kernels carry precise tags, and third-party
+/// kernels fall back to a custom tag plus their radius.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Hash)]
+pub struct KernelKey{pub tag:u8,pub radius:usize}
+impl KernelKey{
+    pub const IDENTITY:Self=Self{tag:0,radius:0};
+    pub const fn box_blur(radius:usize)->Self{Self{tag:1,radius}}
+    pub const fn custom(radius:usize)->Self{Self{tag:255,radius}}
+}
+
+pub trait PixelKernel:Send+Sync{fn radius(&self)->usize;fn apply(&self,sample:&dyn Fn(isize,isize)->Rgba,x:isize,y:isize)->Rgba;
+    /// Stable descriptor used when binding a render to a recoverable receipt.
+    fn receipt_key(&self)->KernelKey{KernelKey::custom(self.radius())}
+}
 
 #[derive(Debug,Clone,Copy)]pub struct IdentityKernel;
-impl PixelKernel for IdentityKernel{fn radius(&self)->usize{0}fn apply(&self,sample:&dyn Fn(isize,isize)->Rgba,x:isize,y:isize)->Rgba{sample(x,y)}}
+impl PixelKernel for IdentityKernel{fn radius(&self)->usize{0}fn apply(&self,sample:&dyn Fn(isize,isize)->Rgba,x:isize,y:isize)->Rgba{sample(x,y)}fn receipt_key(&self)->KernelKey{KernelKey::IDENTITY}}
 
 #[derive(Debug,Clone,Copy)]pub struct BoxBlur{pub radius:usize}
-impl PixelKernel for BoxBlur{fn radius(&self)->usize{self.radius}fn apply(&self,sample:&dyn Fn(isize,isize)->Rgba,x:isize,y:isize)->Rgba{let r=self.radius as isize;let mut sum=[0.0f64;4];let mut n=0.0;for dy in -r..=r{for dx in -r..=r{let p=sample(x+dx,y+dy);sum[0]+=p.r as f64;sum[1]+=p.g as f64;sum[2]+=p.b as f64;sum[3]+=p.a as f64;n+=1.0;}}Rgba::new((sum[0]/n)as f32,(sum[1]/n)as f32,(sum[2]/n)as f32,(sum[3]/n)as f32)}}
+impl PixelKernel for BoxBlur{fn radius(&self)->usize{self.radius}fn apply(&self,sample:&dyn Fn(isize,isize)->Rgba,x:isize,y:isize)->Rgba{let r=self.radius as isize;let mut sum=[0.0f64;4];let mut n=0.0;for dy in -r..=r{for dx in -r..=r{let p=sample(x+dx,y+dy);sum[0]+=p.r as f64;sum[1]+=p.g as f64;sum[2]+=p.b as f64;sum[3]+=p.a as f64;n+=1.0;}}Rgba::new((sum[0]/n)as f32,(sum[1]/n)as f32,(sum[2]/n)as f32,(sum[3]/n)as f32)}fn receipt_key(&self)->KernelKey{KernelKey::box_blur(self.radius)}}
 
 #[derive(Debug,Clone,Default)]
 pub struct FailureSchedule{pub fail_before_tiles:Vec<usize>}
@@ -54,7 +71,7 @@ pub fn render_tiled(image:&Image,plan:&TilePlan,border:BorderMode,kernel:Arc<dyn
     Ok((output,committed))
 }
 
-fn render_tile(image:&Image,tile:&TileSpec,border:BorderMode,kernel:&dyn PixelKernel)->Result<TileResult>{let mut pixels=Vec::with_capacity(tile.core.width*tile.core.height);for y in tile.core.y..tile.core.bottom(){for x in tile.core.x..tile.core.right(){let sample=|sx:isize,sy:isize|sample_border(image,sx,sy,border);pixels.push(kernel.apply(&sample,x as isize,y as isize));}}Ok(TileResult{id:tile.id,core:tile.core,pixels})}
+pub fn render_tile(image:&Image,tile:&TileSpec,border:BorderMode,kernel:&dyn PixelKernel)->Result<TileResult>{let mut pixels=Vec::with_capacity(tile.core.width*tile.core.height);for y in tile.core.y..tile.core.bottom(){for x in tile.core.x..tile.core.right(){let sample=|sx:isize,sy:isize|sample_border(image,sx,sy,border);pixels.push(kernel.apply(&sample,x as isize,y as isize));}}Ok(TileResult{id:tile.id,core:tile.core,pixels})}
 
 pub fn sample_border(image:&Image,x:isize,y:isize,border:BorderMode)->Rgba{let map=|v:isize,n:usize|->Option<usize>{match border{BorderMode::Transparent=>if v<0||v>=n as isize{None}else{Some(v as usize)},BorderMode::Clamp=>Some(v.clamp(0,n as isize-1)as usize),BorderMode::Mirror=>{if n==1{return Some(0)}let period=2*(n as isize-1);let q=v.rem_euclid(period);Some(if q<n as isize{q as usize}else{(period-q)as usize})}}};match(map(x,image.width()),map(y,image.height())){(Some(x),Some(y))=>image.get(x,y).unwrap(),_=>Rgba::TRANSPARENT}}
 

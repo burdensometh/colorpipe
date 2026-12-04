@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["BlendMode"],"fn":["blend_source_over","composite_layers","source_over","source_over_premultiplied"],"struct":["Layer"]};
