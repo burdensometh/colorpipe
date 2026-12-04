@@ -12,10 +12,12 @@ pub mod composite;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod incremental;
 pub mod pixel;
 pub mod reference;
 pub mod tile;
 
 pub use engine::{ColorEngine, RenderReceipt};
 pub use error::{ColorPipeError, Result};
+pub use incremental::IncrementalRenderer;
 
