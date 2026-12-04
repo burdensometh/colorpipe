@@ -46,12 +46,55 @@ pub fn render_tiled(image:&Image,plan:&TilePlan,border:BorderMode,kernel:Arc<dyn
     if image.width()!=plan.image_width||image.height()!=plan.image_height{return Err(ColorPipeError::Render("plan dimensions do not match image".into()));}
     if workers==0{return Err(ColorPipeError::InvalidConfig("worker count must be non-zero".into()));}
     if plan.halo<kernel.radius(){return Err(ColorPipeError::Render(format!("halo {} is smaller than kernel radius {}",plan.halo,kernel.radius())));}
-    plan.validate_cover()?;let input=Arc::new(image.clone());let queue=Arc::new(Mutex::new(plan.tiles.iter().cloned().rev().collect::<Vec<_>>()));let results:Arc<Mutex<BTreeMap<usize,Result<TileResult>>>>=Arc::new(Mutex::new(BTreeMap::new()));let failures=Arc::new(failures.normalized());
-    thread::scope(|scope|{for _ in 0..workers.min(plan.tiles.len()).max(1){let input=Arc::clone(&input);let queue=Arc::clone(&queue);let results=Arc::clone(&results);let kernel=Arc::clone(&kernel);let failures=Arc::clone(&failures);scope.spawn(move||loop{let tile={queue.lock().unwrap().pop()};let Some(tile)=tile else{break};let result=if failures.should_fail(tile.id){Err(ColorPipeError::InjectedFailure{tile_id:tile.id})}else{render_tile(&input,&tile,border,kernel.as_ref())};results.lock().unwrap().insert(tile.id,result);});}});
-    let mut map=Arc::try_unwrap(results).map_err(|_|ColorPipeError::Render("worker result ownership leak".into()))?.into_inner().unwrap();
+    plan.validate_cover()?;
+    let mut map=run_tiles(image,&plan.tiles,border,kernel,workers,failures)?;
     let mut output=Image::new(image.width(),image.height(),Rgba::TRANSPARENT)?;let mut committed=Vec::new();
     for tile in &plan.tiles{let result=map.remove(&tile.id).ok_or_else(||ColorPipeError::Render(format!("missing tile result {}",tile.id)))??;for ly in 0..result.core.height{for lx in 0..result.core.width{output.set(result.core.x+lx,result.core.y+ly,result.pixels[ly*result.core.width+lx])?;}}committed.push(tile.id);}
     Ok((output,committed))
+}
+
+/// Renders exactly the `region` window of the frame already in display
+/// orientation, returning a region-sized image.
+///
+/// Kernel sampling uses absolute frame coordinates and applies `border` against
+/// the *whole* frame, so a directly-rendered region is byte-for-byte the same as
+/// rendering the full frame and cropping it.  Every region tile is computed
+/// before any pixel is published; a failure discards all of them.
+pub fn render_region(image:&Image,region:Rect,tile_width:usize,tile_height:usize,halo:usize,border:BorderMode,kernel:Arc<dyn PixelKernel>,workers:usize,failures:FailureSchedule)->Result<(Image,Vec<usize>)>{
+    if region.width==0||region.height==0{return Err(ColorPipeError::Render("region dimensions must be non-zero".into()));}
+    if region.right()>image.width()||region.bottom()>image.height(){return Err(ColorPipeError::Render(format!("region {}x{}+{}+{} exceeds {}x{} frame",region.width,region.height,region.x,region.y,image.width(),image.height())));}
+    if tile_width==0||tile_height==0{return Err(ColorPipeError::InvalidConfig("tile dimensions must be non-zero".into()));}
+    if workers==0{return Err(ColorPipeError::InvalidConfig("worker count must be non-zero".into()));}
+    if halo<kernel.radius(){return Err(ColorPipeError::Render(format!("halo {} is smaller than kernel radius {}",halo,kernel.radius())));}
+    let tiles=region_tiles(image.width(),image.height(),region,tile_width,tile_height,halo)?;
+    let mut map=run_tiles(image,&tiles,border,kernel,workers,failures)?;
+    let mut output=Image::new(region.width,region.height,Rgba::TRANSPARENT)?;let mut committed=Vec::new();
+    for tile in &tiles{let result=map.remove(&tile.id).ok_or_else(||ColorPipeError::Render(format!("missing tile result {}",tile.id)))??;for ly in 0..result.core.height{for lx in 0..result.core.width{output.set(result.core.x-region.x+lx,result.core.y-region.y+ly,result.pixels[ly*result.core.width+lx])?;}}committed.push(tile.id);}
+    Ok((output,committed))
+}
+
+/// Tiles the requested display region. `halo` never reaches outside the whole
+/// frame, so clamp/mirror/transparent borders are evaluated on the full picture.
+pub fn region_tiles(image_width:usize,image_height:usize,region:Rect,tile_width:usize,tile_height:usize,halo:usize)->Result<Vec<TileSpec>>{
+    if region.width==0||region.height==0{return Err(ColorPipeError::Render("region dimensions must be non-zero".into()));}
+    if region.right()>image_width||region.bottom()>image_height{return Err(ColorPipeError::Render("region exceeds frame".into()));}
+    if tile_width==0||tile_height==0{return Err(ColorPipeError::InvalidConfig("tile dimensions must be non-zero".into()));}
+    let cols=region.width.div_ceil(tile_width);let rows=region.height.div_ceil(tile_height);let count=cols.checked_mul(rows).ok_or_else(||ColorPipeError::InvalidConfig("tile count overflow".into()))?;
+    let mut tiles=Vec::with_capacity(count);
+    for row in 0..rows{for col in 0..cols{
+        let x=region.x+col*tile_width;let y=region.y+row*tile_height;
+        let width=tile_width.min(region.right()-x);let height=tile_height.min(region.bottom()-y);
+        let sx=x.saturating_sub(halo);let sy=y.saturating_sub(halo);
+        let sr=(x+width).saturating_add(halo).min(image_width);let sb=(y+height).saturating_add(halo).min(image_height);
+        tiles.push(TileSpec{id:row*cols+col,core:Rect{x,y,width,height},sample:Rect{x:sx,y:sy,width:sr-sx,height:sb-sy},core_offset_x:x-sx,core_offset_y:y-sy});
+    }}
+    Ok(tiles)
+}
+
+fn run_tiles(image:&Image,tiles:&[TileSpec],border:BorderMode,kernel:Arc<dyn PixelKernel>,workers:usize,failures:FailureSchedule)->Result<BTreeMap<usize,Result<TileResult>>>{
+    let input=Arc::new(image.clone());let queue=Arc::new(Mutex::new(tiles.iter().cloned().rev().collect::<Vec<_>>()));let results:Arc<Mutex<BTreeMap<usize,Result<TileResult>>>>=Arc::new(Mutex::new(BTreeMap::new()));let failures=Arc::new(failures.normalized());
+    thread::scope(|scope|{for _ in 0..workers.min(tiles.len()).max(1){let input=Arc::clone(&input);let queue=Arc::clone(&queue);let results=Arc::clone(&results);let kernel=Arc::clone(&kernel);let failures=Arc::clone(&failures);scope.spawn(move||loop{let tile={queue.lock().unwrap().pop()};let Some(tile)=tile else{break};let result=if failures.should_fail(tile.id){Err(ColorPipeError::InjectedFailure{tile_id:tile.id})}else{render_tile(&input,&tile,border,kernel.as_ref())};results.lock().unwrap().insert(tile.id,result);});}});
+    Arc::try_unwrap(results).map_err(|_|ColorPipeError::Render("worker result ownership leak".into())).map(|m|m.into_inner().unwrap())
 }
 
 fn render_tile(image:&Image,tile:&TileSpec,border:BorderMode,kernel:&dyn PixelKernel)->Result<TileResult>{let mut pixels=Vec::with_capacity(tile.core.width*tile.core.height);for y in tile.core.y..tile.core.bottom(){for x in tile.core.x..tile.core.right(){let sample=|sx:isize,sy:isize|sample_border(image,sx,sy,border);pixels.push(kernel.apply(&sample,x as isize,y as isize));}}Ok(TileResult{id:tile.id,core:tile.core,pixels})}

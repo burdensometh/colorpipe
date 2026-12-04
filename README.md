@@ -19,7 +19,8 @@ The public library exposes four complete paths:
 - Worker completion order is not publication order. Tile results are committed by stable tile id only after every tile succeeds.
 - Portable raster decoders enforce a caller-supplied pixel limit before allocating the image.
 - Configuration v2 carries a CRC32 and explicit white points. The v1 reader supplies its historical D65 and maximum-image defaults.
+- Stored orientation is explicit metadata (v3): a quarter turn swaps width/height and remaps local coordinates; border rules are evaluated against the oriented frame. A string-oriented decode equals rotating the whole image first, and rendering a region equals cropping a full-frame render.
 
 ## Verification
 
-Run `cargo test --all-targets`. Unit tests cover matrix inversion, profile round trips, transfer-function knees, alpha invariants, non-divisible tile coverage, border sampling, failure-before-publication, portable raster round trips, and configuration corruption. Integration tests compare tiled blur with an independent whole-frame scalar reference across all border modes and exercise the full color → composite → tile → encode path.
+Run `cargo test --all-targets`. Unit tests cover matrix inversion, profile round trips, transfer-function knees, alpha invariants, non-divisible tile coverage, border sampling, failure-before-publication, portable raster round trips, configuration corruption, orientation coordinate mapping, and rotated-image identity. Integration tests compare tiled blur with an independent whole-frame scalar reference across all border modes, and assert that oriented decode plus region rendering is byte-identical to rotate-the-whole-image-then-crop, with no partial publication on failure.
