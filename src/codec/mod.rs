@@ -1,22 +1,53 @@
 use crate::config::Precision;
+use crate::dither::{quantize_alpha,quantize_rgb,quantize_rgb_tiled,DitherMode};
 use crate::error::{ColorPipeError,Result};
-use crate::pixel::{dequantize_u16,dequantize_u8,quantize_u16,quantize_u8,Image,Rgba};
+use crate::pixel::{dequantize_u16,dequantize_u8,Image,Rgba};
+use crate::tile::FailureSchedule;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]pub enum PortableFormat{Ppm,Pam}
 
+/// Historical encoding entry point.  Dithering is off, so the bytes are exactly
+/// those produced before dithering existed.
 pub fn encode_portable(image:&Image,format:PortableFormat,precision:Precision)->Result<Vec<u8>>{
-    match(format,precision){(PortableFormat::Ppm,Precision::U8)=>encode_ppm(image,false),(PortableFormat::Ppm,Precision::U16)=>encode_ppm(image,true),(PortableFormat::Pam,Precision::U8)=>encode_pam(image,false),(PortableFormat::Pam,Precision::U16)=>encode_pam(image,true),(_,Precision::F32)=>Err(ColorPipeError::Encode("portable pixmaps do not support f32 samples".into()))}
+    encode_portable_dithered(image,format,precision,DitherMode::Off)
 }
 
-fn encode_ppm(image:&Image,u16_samples:bool)->Result<Vec<u8>>{
+/// Encode with an explicit dither mode.  Dithering affects only the encoded
+/// output-gamut RGB samples; alpha is quantized independently and is
+/// byte-identical to the undithered encoding.
+pub fn encode_portable_dithered(image:&Image,format:PortableFormat,precision:Precision, dither:DitherMode)->Result<Vec<u8>>{
+    let rgb=quantize_rgb(image,precision,dither)?;
+    let alpha=quantize_alpha(image,precision)?;
+    let u16_samples=match precision{Precision::U8=>false,Precision::U16=>true,Precision::F32=>return Err(ColorPipeError::Encode("portable pixmaps do not support f32 samples".into()))};
+    write_portable(image,format,u16_samples,&rgb,&alpha)
+}
+
+/// Tile-partitioned encoding.  The dither schedule is the whole-image raster
+/// scan; `tile_width`, `tile_height` and `workers` describe how the samples are
+/// partitioned for parallel publication.  `failures` injects tile failures; on
+/// any failure nothing is written and the error state is discarded, so a retry
+/// cannot double-apply diffusion.  The bytes are identical to
+/// [`encode_portable_dithered`] for every worker count.
+pub fn encode_portable_tiled(image:&Image,format:PortableFormat,precision:Precision,dither:DitherMode,tile_width:usize,tile_height:usize,workers:usize,failures:FailureSchedule)->Result<Vec<u8>>{
+    let rgb=quantize_rgb_tiled(image,precision,dither,tile_width,tile_height,workers,failures)?;
+    let alpha=quantize_alpha(image,precision)?;
+    let u16_samples=match precision{Precision::U8=>false,Precision::U16=>true,Precision::F32=>return Err(ColorPipeError::Encode("portable pixmaps do not support f32 samples".into()))};
+    write_portable(image,format,u16_samples,&rgb,&alpha)
+}
+
+fn write_portable(image:&Image,format:PortableFormat,u16_samples:bool,rgb:&[[u16;3]],alpha:&[u16])->Result<Vec<u8>>{
+    match format{PortableFormat::Ppm=>write_ppm(image,u16_samples,rgb),PortableFormat::Pam=>write_pam(image,u16_samples,rgb,alpha)}
+}
+
+fn write_ppm(image:&Image,u16_samples:bool,rgb:&[[u16;3]])->Result<Vec<u8>>{
     let max=if u16_samples{65535}else{255};let mut out=format!("P6\n{} {}\n{}\n",image.width(),image.height(),max).into_bytes();
-    if u16_samples{out.reserve(image.len()*6);for p in image.pixels(){for v in[p.r,p.g,p.b]{out.extend_from_slice(&quantize_u16(v).to_be_bytes());}}}else{out.reserve(image.len()*3);for p in image.pixels(){out.extend_from_slice(&[quantize_u8(p.r),quantize_u8(p.g),quantize_u8(p.b)]);}}
+    if u16_samples{out.reserve(image.len()*6);for p in rgb{for &v in p{out.extend_from_slice(&v.to_be_bytes());}}}else{out.reserve(image.len()*3);for p in rgb{out.extend_from_slice(&[p[0] as u8,p[1] as u8,p[2] as u8]);}}
     Ok(out)
 }
 
-fn encode_pam(image:&Image,u16_samples:bool)->Result<Vec<u8>>{
+fn write_pam(image:&Image,u16_samples:bool,rgb:&[[u16;3]],alpha:&[u16])->Result<Vec<u8>>{
     let max=if u16_samples{65535}else{255};let mut out=format!("P7\nWIDTH {}\nHEIGHT {}\nDEPTH 4\nMAXVAL {}\nTUPLTYPE RGB_ALPHA\nENDHDR\n",image.width(),image.height(),max).into_bytes();
-    if u16_samples{out.reserve(image.len()*8);for p in image.pixels(){for v in[p.r,p.g,p.b,p.a]{out.extend_from_slice(&quantize_u16(v).to_be_bytes());}}}else{out.reserve(image.len()*4);for p in image.pixels(){out.extend_from_slice(&[quantize_u8(p.r),quantize_u8(p.g),quantize_u8(p.b),quantize_u8(p.a)]);}}
+    if u16_samples{out.reserve(image.len()*8);for (p,a) in rgb.iter().zip(alpha){for &v in p{out.extend_from_slice(&v.to_be_bytes());}out.extend_from_slice(&a.to_be_bytes());}}else{out.reserve(image.len()*4);for (p,a) in rgb.iter().zip(alpha){out.extend_from_slice(&[p[0] as u8,p[1] as u8,p[2] as u8,*a as u8]);}}
     Ok(out)
 }
 

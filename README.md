@@ -17,8 +17,9 @@ The public library exposes four complete paths:
 - Color mixing happens in a linear working profile. Transfer curves are decoded before matrix conversion and encoded only at the output boundary.
 - Every tile core covers an output pixel exactly once. Halo pixels are sampled according to an explicit clamp, mirror, or transparent border rule.
 - Worker completion order is not publication order. Tile results are committed by stable tile id only after every tile succeeds.
+- Integer output supports deterministic error-diffusion dithering (`DitherMode::FloydSteinberg`). Dithering acts only on the output-gamut encoded RGB samples; alpha is quantized independently and is never perturbed. The diffusion schedule is the whole-image raster scan, so tile-parallel and whole-image runs produce identical bytes for any worker count, and a failed attempt discards all error state so a retry never re-applies diffusion. `DitherMode::Off` reproduces the historical bytes exactly.
 - Portable raster decoders enforce a caller-supplied pixel limit before allocating the image.
-- Configuration v2 carries a CRC32 and explicit white points. The v1 reader supplies its historical D65 and maximum-image defaults.
+- Configuration v2 carries a CRC32 and explicit white points. The v1 reader supplies its historical D65 and maximum-image defaults. Configurations that enable dithering are written as v3 (byte-identical v2 layout plus a dither tag); undithered configurations still emit the historical v2 bytes.
 
 ## Verification
 

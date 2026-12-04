@@ -10,12 +10,14 @@ pub mod codec;
 pub mod color;
 pub mod composite;
 pub mod config;
+pub mod dither;
 pub mod engine;
 pub mod error;
 pub mod pixel;
 pub mod reference;
 pub mod tile;
 
+pub use dither::{Dither, DitherMode};
 pub use engine::{ColorEngine, RenderReceipt};
 pub use error::{ColorPipeError, Result};
 
